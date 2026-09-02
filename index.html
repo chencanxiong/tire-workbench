@@ -3193,7 +3193,17 @@ function parseOrder(text, mode) {
     let nm = text.match(/收件人[：:]\s*([^\d\s,，。\n：:()（）]{1,12})/)
           || text.match(/收货人[：:]\s*([^\d\s,，。\n：:()（）]{1,12})/)
           || text.match(/(?:联系人|收件名|名字)[：:]\s*([^\d\s,，。\n：:()（）]{1,12})/);
-    if (nm) order.name = nm[1].trim();
+    if (nm) {
+      order.name = nm[1].trim();
+    } else {
+      // 姓名与手机号同行（无标签）：如「张卫建 13912265518」
+      let npm = text.match(/([\u4e00-\u9fa5·]{2,5})\s*1[3-9]\d{9}/);
+      if (npm) {
+        const cand = npm[1];
+        // 排除地址片段被误判为姓名（地址行不含 11 位手机号，此正则已天然过滤；此处再兜底一次）
+        if (!/[省市区县镇乡村路街道号栋楼室苑小区花园广场大厦]/.test(cand)) order.name = cand;
+      }
+    }
   }
 
   // --- 补充识别：联系方式 / 电话 / 手机（优先带标签，兜底任意位置手机号）---
@@ -3203,6 +3213,56 @@ function parseOrder(text, mode) {
     else {
       let all = text.match(/1[3-9]\d{9}/g);
       if (all && all.length) order.phone = all[0];
+    }
+  }
+
+  // --- 独立行兜底（无标签的扁平粘贴格式）：数量 / 日期 / 型号 / 收件地址 ---
+  const _lines = text.split('\n').map(s => s.trim()).filter(s => s);
+  const _isPhoneLine = (l) => /1[3-9]\d{9}/.test(l);
+  const _isPureNum = (l) => /^[\d.\/]+$/.test(l); // 仅数字/点的行，如 "1"、"9.2"
+  const _isAmountLine = (l) => /(全款|代收|定金|到付|代付|型号|数量|日期|收件人|收货人|联系人|电话|手机|联系方式)/.test(l);
+
+  // 数量（中文数词 + 量词）：如「四个」→ 4
+  if (!order.qty || order.qty === '-') {
+    let qm = text.match(/([一二两三四五六七八九十]+)\s*(?:个|条|只|件|套)/);
+    if (qm) order.qty = parseChineseNumber(qm[1]);
+  }
+
+  // 日期（独立行 月.日 或 月/日）：如「9.2」「9/2」
+  if (!order.date || order.date === '-') {
+    let dm = text.match(/(?:^|\n)\s*(\d{1,2})\.(\d{1,2})\s*(?:\n|$)/)
+          || text.match(/(?:^|\n)\s*(\d{1,2})\/(\d{1,2})\s*(?:\n|$)/);
+    if (dm) order.date = dm[1] + '/' + dm[2];
+  }
+
+  // 型号（独立行含品牌/规格）：如「255 45 19倍耐力PZ4」
+  if ((!order.model || order.model === '-') && !order.brand) {
+    for (let line of _lines) {
+      if (_isPhoneLine(line) || _isPureNum(line) || _isAmountLine(line)) continue;
+      if (order.address && order.address !== '-' && line === order.address) continue;
+      // 规格 + 品牌（数字 数字 数字 品牌...）：255 45 19 倍耐力 PZ4
+      let sp = line.match(/(\d{2,3})\s+(\d{1,2})\s+(\d{1,2})\s*([\u4e00-\u9fa5A-Za-z]+?)([A-Za-z0-9]+)/);
+      if (sp) {
+        order.spec = `${sp[1]}/${sp[2]}/${sp[3]}`;
+        let rest = sp[4] + sp[5];
+        for (const b of BRANDS) { if (rest.includes(b)) { order.brand = b; break; } }
+        break;
+      }
+      // 仅含品牌关键词的行
+      let matchedBrand = null;
+      for (const b of BRANDS) { if (line.includes(b)) { matchedBrand = b; break; } }
+      if (matchedBrand) { order.brand = matchedBrand; break; }
+    }
+  }
+
+  // 收件地址（独立行，无标签）：如「江苏省南通市通州区石港镇凤凰华庭6号楼202室」
+  if (!order.address || order.address === '-') {
+    for (let line of _lines) {
+      if (_isPureNum(line) || _isPhoneLine(line) || _isAmountLine(line)) continue;
+      if (/(省|市|区|县|镇|乡|路|街|道|号|室|栋|楼|小区|花园|苑|庄|村|大厦|广场|巷|弄|里)/.test(line) && line.length >= 8) {
+        order.address = line.replace(/\s+/g, ' ').trim();
+        break;
+      }
     }
   }
 

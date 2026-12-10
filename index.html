@@ -285,6 +285,32 @@ html, body {
 }
 .order-card-body .field-value.money { color: var(--success); }
 .order-card-body .field-value.danger { color: var(--danger); }
+/* 物流单号：卡片上行内编辑（点击直接填写，无需进编辑弹窗） */
+.order-card-body .tracking-inline {
+  color: var(--text);
+  font-weight: 500;
+  cursor: pointer;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px dashed transparent;
+  transition: background 0.15s, border-color 0.15s;
+  word-break: break-all;
+}
+.order-card-body .tracking-inline:hover { background: #eef5ff; border-color: var(--primary); }
+.order-card-body .tracking-inline.empty { color: var(--text-muted); font-weight: 400; }
+.order-card-body .tracking-inline-input {
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text);
+  border: 1px solid var(--primary);
+  border-radius: 6px;
+  padding: 2px 6px;
+  width: 210px;
+  max-width: 100%;
+  outline: none;
+  background: #fff;
+}
 
 .order-card-footer {
   display: flex;
@@ -1218,7 +1244,7 @@ html, body {
     <div class="page" id="page-list">
       <div class="search-bar">
         <div class="search-input-wrap">
-          <input type="text" id="searchInput" autocomplete="off" placeholder="🔍 搜索型号/收件人/联系方式/地址..." oninput="renderOrderList()">
+          <input type="text" id="searchInput" autocomplete="off" placeholder="🔍 搜索型号/收件人/联系方式/地址...">
           <button class="search-clear" id="searchClearBtn" type="button" style="display:none;" onclick="clearSearch()">✕</button>
         </div>
       </div>
@@ -2930,6 +2956,8 @@ function switchPage(pageName) {
     if (si) si.value = '';
     const cb = document.getElementById('searchClearBtn');
     if (cb) cb.style.display = 'none';
+    if (typeof __searchTimer !== 'undefined' && __searchTimer) { clearTimeout(__searchTimer); __searchTimer = null; }
+    __lastSearchRendered = '';
     renderOrderList();
   }
   if (pageName === 'cost') renderCostTable();
@@ -3577,6 +3605,12 @@ function renderOrderList() {
   const searchEl = document.getElementById('searchInput');
   const search = searchEl ? searchEl.value.toLowerCase().trim() : '';
 
+  // 预建「订单对象 → 真实索引」映射，替代循环内 orders.indexOf（O(n²) → O(1)）
+  const idxMap = new Map();
+  (orders || []).forEach((o, i) => { if (o && typeof o === 'object') idxMap.set(o, i); });
+  // 成本表只构建一次，供本轮渲染的所有卡片复用（避免每张卡重复遍历成本表）
+  const costMapForRender = getCostMap();
+
   let filtered = (orders || []).filter(o => o && typeof o === 'object');
   if (search) {
     filtered = filtered.filter(o => Object.values(o).some(v => String(v).toLowerCase().includes(search)));
@@ -3598,7 +3632,7 @@ function renderOrderList() {
 
   let html = '';
   filtered.forEach((order) => {
-    const realIdx = orders.indexOf(order);
+    const realIdx = idxMap.has(order) ? idxMap.get(order) : 0;
     const status = order.status || '未发货';
     const amount = getOrderAmount(order);
     // 作废订单默认折叠（但仍可点击展开）；用户手动展开过的作废卡保持展开
@@ -3615,7 +3649,7 @@ function renderOrderList() {
     
     // 卡片正文：型号作为标题已在头部展示，状态作为底部徽章；正文按用户指定优先级布局
     // 成本单价 / 成本总货款：优先订单手动填写，否则成本表按型号派生（成本单价 × 数量）
-    const costPrice = getOrderCostUnitPrice(order);
+    const costPrice = getOrderCostUnitPrice(order, costMapForRender);
     const costQty = parseInt(order.qty);
     const costTotalVal = (costPrice != null && !isNaN(costQty)) ? (costPrice * costQty) : null;
     html += `<div class="order-card-body">`;
@@ -3624,6 +3658,14 @@ function renderOrderList() {
     const MONEY_KEYS = new Set(['costUnitPrice', 'costTotal', 'shipping', 'cod', 'deposit', 'fullpay']);
     const labelOf = (key) => { const c = COLUMNS.find(x => x.key === key); return c ? c.label : key; };
     const addField = (key, value, labelOverride) => {
+      // 物流单号单独渲染成可点击行内编辑（空值也显示占位，点击即可填写）
+      if (key === 'trackingNo') {
+        const t = (value !== null && value !== undefined && value !== '' && value !== '-') ? String(value) : '';
+        const shown = t ? escapeHtml(t) : '<span style="color:var(--text-muted);">点击填写单号</span>';
+        html += `<div class="field" style="width:100%;"><span class="field-label">物流单号：</span>`;
+        html += `<span class="tracking-inline${t ? '' : ' empty'}" data-idx="${realIdx}" onclick="startTrackingEdit(event, this, ${realIdx})" title="点击填写/修改物流单号">${shown}</span></div>`;
+        return;
+      }
       if (value === null || value === undefined || value === '' || value === '-') return;
       const label = labelOverride || labelOf(key);
       const fw = FULL_WIDTH.has(key) ? ' style="width:100%;"' : '';
@@ -3678,6 +3720,90 @@ function toggleCard(e, el) {
     if (willCollapse) expandedVoidIds.add(oid); // 手动展开
     else expandedVoidIds.delete(oid); // 手动收起
   }
+}
+
+// ===== 卡片上直接编辑物流单号（点击物流单号就地输入，无需进入编辑弹窗）=====
+function startTrackingEdit(e, el, idx) {
+  if (e) { e.stopPropagation(); e.preventDefault(); }
+  if (!el || !orders[idx]) return;
+  // 已在编辑中则跳过
+  if (el.querySelector('input.tracking-inline-input')) return;
+  const cur = orders[idx].trackingNo || orders[idx].trackingNo === 0 ? String(orders[idx].trackingNo) : '';
+  const realVal = (cur === '-' || cur === 'undefined' || cur === 'null') ? '' : cur;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'tracking-inline-input';
+  input.value = realVal;
+  input.placeholder = '输入单号，完整单号自动转「已发货」';
+  el.innerHTML = '';
+  el.appendChild(input);
+  input.focus();
+  input.select();
+  // 阻止输入相关事件冒泡到卡片（否则点击输入框会触发折叠）
+  ['click','input','keydown','keyup','focus','blur'].forEach(t => {
+    input.addEventListener(t, ev => ev.stopPropagation());
+  });
+  input.addEventListener('keydown', function(ev) {
+    if (ev.key === 'Enter') { ev.preventDefault(); finishTrackingEdit(input, el, idx, true); }
+    else if (ev.key === 'Escape') { ev.preventDefault(); finishTrackingEdit(el, idx, false); }
+  });
+  input.addEventListener('blur', function() { finishTrackingEdit(input, el, idx, true); });
+}
+
+function finishTrackingEdit(input, el, idx, commit) {
+  if (!orders[idx] || !el) return;
+  // 防止 blur 与 Enter 重复触发
+  if (el.getAttribute('data-editing') === 'done') return;
+  el.setAttribute('data-editing', 'done');
+  const val = commit ? (input ? input.value.trim() : '') : (el.getAttribute('data-before') || '');
+  if (commit) {
+    updateCell(idx, 'trackingNo', val || '-');
+    // 若处于状态筛选，填入后订单状态可能变化，重渲染以反映筛选结果
+    if (statusFilter.length) renderOrderList();
+  }
+  // 局部刷新该字段显示，不整表重渲染（保持顺畅、不丢其它 UI 状态）
+  const shown = val && val !== '-'
+    ? escapeHtml(val)
+    : '<span style="color:var(--text-muted);">点击填写单号</span>';
+  el.innerHTML = shown;
+  el.classList.toggle('empty', !(val && val !== '-'));
+}
+
+// ===== 卡片上直接编辑物流单号（点击物流单号就地输入，无需进入编辑弹窗）=====
+function startTrackingEdit(e, el, idx) {
+  if (e) { e.stopPropagation(); e.preventDefault(); }
+  if (!el || !orders[idx]) return;
+  if (el.querySelector && el.querySelector('input.tracking-inline-input')) return;
+  const raw = orders[idx].trackingNo;
+  const orig = (raw === null || raw === undefined || raw === '-') ? '' : String(raw);
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'tracking-inline-input';
+  input.value = orig;
+  input.placeholder = '输入单号后回车保存';
+  input._done = false;
+  input._orig = orig;
+  input.addEventListener('click', ev => ev.stopPropagation());
+  input.addEventListener('input', ev => ev.stopPropagation());
+  input.addEventListener('keydown', ev => {
+    ev.stopPropagation();
+    if (ev.key === 'Enter') { ev.preventDefault(); finishTrackingEdit(input, idx, false); }
+    else if (ev.key === 'Escape') { ev.preventDefault(); finishTrackingEdit(input, idx, true); }
+  });
+  input.addEventListener('blur', () => finishTrackingEdit(input, idx, false));
+  el.replaceWith(input);
+  try { input.focus(); input.select(); } catch (err) {}
+}
+
+function finishTrackingEdit(input, idx, cancel) {
+  if (!input || input._done) return;
+  input._done = true;
+  const val = cancel ? (input._orig || '') : String(input.value || '').trim();
+  // 复用 updateCell：自动处理"填入完整单号→已发货"及数据持久化
+  updateCell(idx, 'trackingNo', val || '-');
+  // 重渲染同步状态徽章/统计金额；仅在编辑结束时执行一次，输入过程不重渲染
+  renderOrderList();
+  if (!cancel) showToast(val ? '物流单号已保存' : '已清空物流单号', 'success');
 }
 
 // 设置订单状态；当状态切换为「拒收」时，代收金额自动归零（仍可手动修改）
@@ -3806,6 +3932,9 @@ function clearSearch() {
   if (si) si.value = '';
   const cb = document.getElementById('searchClearBtn');
   if (cb) cb.style.display = 'none';
+  // 取消挂起的防抖，避免清除后又触发一次延迟渲染；同步状态并立即渲染
+  if (typeof __searchTimer !== 'undefined' && __searchTimer) { clearTimeout(__searchTimer); __searchTimer = null; }
+  __lastSearchRendered = '';
   renderOrderList();
   if (si) si.focus();
 }
@@ -4506,9 +4635,10 @@ function getCostMap() {
 }
 
 // 按订单型号查成本单价：精确匹配 → 最长公共子串兜底（适用于「米其林 245/35/20」与「245/35/20」互查）
-function getCostUnitPrice(model) {
+// 可选传入预构建的成本 map（列表渲染时只构建一次，避免每张卡片重复遍历成本表）
+function getCostUnitPrice(model, costMap) {
   if (!model || model === '-') return null;
-  const map = getCostMap();
+  const map = costMap || getCostMap();
   if (!Object.keys(map).length) return null;
   const nm = normalizeModelForMatch(model);
   if (map[nm] != null) return map[nm];
@@ -4524,13 +4654,14 @@ function getCostUnitPrice(model) {
 }
 
 // 订单生效成本单价：优先取订单手动填写值（order.costUnitPrice），无效时回退成本表按型号派生
-function getOrderCostUnitPrice(order) {
+// 可选传入预构建的成本 map（同上，用于列表渲染提速）
+function getOrderCostUnitPrice(order, costMap) {
   const manual = order && order.costUnitPrice;
   if (manual != null && manual !== '' && manual !== '-') {
     const p = parseInt(String(manual).replace(/[^\d]/g, ''));
     if (!isNaN(p)) return p;
   }
-  return getCostUnitPrice(order ? order.model : null);
+  return getCostUnitPrice(order ? order.model : null, costMap);
 }
 
 function importCostExcel() { document.getElementById('costFileInput').click(); }
@@ -5035,20 +5166,34 @@ updateStatsBar();
 if (orders.length > 0) {
   createAutoBackup();
 }
-// Robust search handling: mobile WebViews (e.g. WeChat) often don't fire oninput
-// reliably, so we bind multiple events and keep an explicit clear button.
+// 搜索输入：防抖 + 事件去重（性能优化）
+// 移动端 WebView（如微信）有时不可靠触发 input，故保留多事件兼容；
+// 但多个事件会在一次输入中重复触发，这里用防抖把它们合并成一次渲染，
+// 避免每敲一个字符就全量重建订单卡片导致卡顿。
+var __searchTimer = null;
+var __lastSearchRendered = null; // 上次已渲染的搜索词，避免相同内容重复渲染
+function onSearchInput() {
+  const si = document.getElementById('searchInput');
+  if (!si) return;
+  const cb = document.getElementById('searchClearBtn');
+  if (cb) cb.style.display = si.value ? 'block' : 'none';
+  const val = si.value;
+  if (__searchTimer) clearTimeout(__searchTimer);
+  __searchTimer = setTimeout(function() {
+    __searchTimer = null;
+    // 值未变化则跳过，防止 keyup/input/compositionend 连发造成重复渲染
+    if (val === __lastSearchRendered) return;
+    __lastSearchRendered = val;
+    renderOrderList();
+  }, 140);
+}
 (function attachSearchListeners() {
   const si = document.getElementById('searchInput');
   if (!si) return;
-  const onSearch = function() {
-    const cb = document.getElementById('searchClearBtn');
-    if (cb) cb.style.display = si.value ? 'block' : 'none';
-    renderOrderList();
-  };
-  si.addEventListener('input', onSearch);
-  si.addEventListener('keyup', onSearch);
-  si.addEventListener('compositionend', onSearch);
-  si.addEventListener('search', onSearch);
+  si.addEventListener('input', onSearchInput);
+  si.addEventListener('keyup', onSearchInput);
+  si.addEventListener('compositionend', onSearchInput);
+  si.addEventListener('search', onSearchInput);
 })();
 // Initialize cloud sync (async, non-blocking)
 initSync();
